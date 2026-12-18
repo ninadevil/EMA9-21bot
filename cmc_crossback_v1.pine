@@ -1,0 +1,1083 @@
+//@version=6
+// ════════════════════════════════════════════════════════════════════════════
+//  CMC | CryptoMindCapital – EMA 9/21 CROSSBACK STRATEGY            v1.1.0
+//  Backtesting- und Signalversion (TradingView → Webhook → Railway → Telegram)
+// ────────────────────────────────────────────────────────────────────────────
+//  Verbindlich festgelegt (Klärung vom 18.12.2026):
+//    • Crossback = VOLLER EMA-Cross: EMA 9 kreuzt EMA 21 gegen den Trend
+//      (Korrektur) und danach wieder zurück in Trendrichtung.
+//    • Sweep-Zeitpunkt und Entry-Trigger: getrennte Testvarianten.
+//  Noch mit Mathias zu klären: Stop-Loss-Modell, Entry-Präzisierung auf
+//  kleinerem Timeframe, genaue Definition von Retest und BOS-Level.
+//  Alle Schwellenwerte sind TESTPARAMETER, keine bestätigten CMC-Regeln.
+//
+//  Anti-Repainting:
+//    • Signale nur auf bestätigten Kerzen, Ausführung zur Eröffnung der Folgekerze.
+//    • Werte höherer Timeframes nur von abgeschlossenen Kerzen ([1] + lookahead_on).
+//    • Pivots erst ab Bestätigung, Sweeps nur in Echtzeit-Reihenfolge.
+// ════════════════════════════════════════════════════════════════════════════
+strategy("CMC EMA 9/21 Crossback v1.1.0", shorttitle = "CMC 9/21", overlay = true, pyramiding = 0, initial_capital = 100000, default_qty_type = strategy.fixed, default_qty_value = 1, commission_type = strategy.commission.percent, commission_value = 0.05, slippage = 1, margin_long = 10, margin_short = 10, backtest_fill_limits_assumption = 1, calc_on_every_tick = false, process_orders_on_close = false, use_bar_magnifier = true, max_labels_count = 500, max_lines_count = 500, max_bars_back = 2000)
+
+const string STRAT_ID = "CMC_EMA_CROSSBACK"
+const string VERSION  = "1.1.0"
+// Sonderzeichen für JSON (eigene Konstanten, damit Strings eindeutig bleiben)
+const string DQ = '"'
+const string BS = "\\"
+const string LB = "{"
+const string RB = "}"
+
+// ─── Options-Konstanten ──────────────────────────────────────────────────────
+const string LIQ_BOTH = "Intern + Extern"
+const string LIQ_INT  = "Nur intern"
+const string LIQ_EXT  = "Nur extern"
+const string LIQ_EQ   = "Nur Equal Highs/Lows"
+
+const string ST_HTF   = "Trend-Timeframe"
+const string ST_CHART = "Chart-Timeframe"
+const string ST_OFF   = "Aus"
+
+const string SW_BEFORE = "Vor dem ersten Cross"
+const string SW_DURING = "Während der Korrektur"
+const string SW_WINDOW = "Vor oder während (Fenster)"
+
+const string TR_CROSS  = "Crossback-Kerze"
+const string TR_BOS    = "Strukturbruch (BOS)"
+const string TR_RETEST = "Korrektiver Retest"
+
+const string ZN_EMAF = "EMA schnell"
+const string ZN_EMAS = "EMA langsam"
+const string ZN_RETR = "Retracement Sweep-Extrem bis Signal"
+
+const string OT_MKT = "Market"
+const string OT_LMT = "Limit im Rücklaufbereich"
+
+const string SL_A = "A – Sweep-Extrem"
+const string SL_B = "B – Sweep-Extrem + Puffer"
+const string SL_C = "C – ATR"
+
+const string TP_RR    = "Fixes CRV"
+const string TP_INT   = "Interne Liquidität"
+const string TP_EXT   = "Externe Liquidität"
+const string TP_SWING = "Vorheriges Swing-Hoch/-Tief"
+const string TP_TRAIL = "Trailing Stop"
+const string TP_EMA   = "EMA-Exit (Schluss jenseits EMA langsam)"
+const string TP_TIME  = "Zeitbasiert"
+
+const string DIR_BOTH  = "Long + Short"
+const string DIR_LONG  = "Nur Long"
+const string DIR_SHORT = "Nur Short"
+
+const string PH_ALL = "Alle (im Zeitraum)"
+const string PH_DEV = "Nur Entwicklung (DEV)"
+const string PH_VAL = "Nur Validierung (VAL)"
+const string PH_OOS = "Nur Out-of-Sample (OOS)"
+const string PH_DV  = "DEV + VAL"
+
+// ════════════════════════════════════════════════════════════════════════════
+//  INPUTS
+// ════════════════════════════════════════════════════════════════════════════
+const string G_TF = "① Timeframes"
+htfTF  = input.timeframe("60", "Trend-Timeframe", group = G_TF, tooltip = "Trendbestimmung: EMA-Lage und Marktstruktur. Setup-Erkennung und Entry laufen in v1.1 auf dem Chart-Timeframe. Der Trend-Timeframe muss mindestens so groß wie der Chart-Timeframe sein.")
+useHTF = input.bool(true, "Trendfilter: EMA schnell über/unter EMA langsam auf dem Trend-Timeframe", group = G_TF)
+
+const string G_EMA = "② EMAs"
+lenF = input.int(9, "EMA schnell", minval = 1, group = G_EMA)
+lenS = input.int(21, "EMA langsam", minval = 2, group = G_EMA)
+
+const string G_REG = "③ Marktregime [Testparameter]"
+minTrendBars = input.int(5, "Trendbein: min. Kerzen mit EMA-Lage in Trendrichtung", minval = 1, group = G_REG)
+minSpreadATR = input.float(0.2, "Trendbein: min. maximale EMA-Spreizung (ATR)", minval = 0, step = 0.05, group = G_REG)
+regLookback  = input.int(50, "Seitwärtsfilter: Lookback (Kerzen)", minval = 5, group = G_REG)
+maxCrosses   = input.int(4, "Seitwärtsfilter: max. EMA-Kreuzungen im Lookback", minval = 1, group = G_REG)
+structSrc    = input.string(ST_HTF, "Marktstruktur (HH+HL bzw. LH+LL) prüfen auf", options = [ST_HTF, ST_CHART, ST_OFF], group = G_REG)
+
+const string G_LIQ = "④ Liquidität & Sweep [Testparameter]"
+intLeft      = input.int(3, "Interne Pivots: links / rechts", minval = 1, group = G_LIQ, inline = "pi")
+intRight     = input.int(3, "", minval = 1, group = G_LIQ, inline = "pi")
+extLeft      = input.int(10, "Externe Pivots: links / rechts", minval = 2, group = G_LIQ, inline = "pe")
+extRight     = input.int(10, "", minval = 1, group = G_LIQ, inline = "pe")
+liqType      = input.string(LIQ_BOTH, "Relevante Liquidität", options = [LIQ_BOTH, LIQ_INT, LIQ_EXT, LIQ_EQ], group = G_LIQ)
+eqTolATR     = input.float(0.10, "Equal-Toleranz (ATR)", minval = 0, step = 0.01, group = G_LIQ)
+minPenTicks  = input.int(1, "Mindestüberschreitung (Ticks)", minval = 0, group = G_LIQ)
+minPenATR    = input.float(0.0, "Mindestüberschreitung (ATR, 0 = aus)", minval = 0, step = 0.01, group = G_LIQ)
+maxOverTicks = input.int(0, "Max. Überschreitung (Ticks, 0 = aus)", minval = 0, group = G_LIQ)
+maxOverATR   = input.float(1.0, "Max. Überschreitung (ATR, 0 = aus)", minval = 0, step = 0.05, group = G_LIQ)
+reclaimBars  = input.int(3, "Kerzen für Rückeroberung (0 = gleiche Kerze)", minval = 0, group = G_LIQ)
+maxAge       = input.int(200, "Max. Alter Liquiditätslevel (Kerzen)", minval = 10, group = G_LIQ)
+maxLevels    = input.int(30, "Max. aktive Level je Seite", minval = 5, maxval = 100, group = G_LIQ)
+
+const string G_CB = "⑤ Crossback"
+sweepMode       = input.string(SW_WINDOW, "Sweep-Zeitpunkt (Testvariante)", options = [SW_BEFORE, SW_DURING, SW_WINDOW], group = G_CB)
+sweepBeforeBars = input.int(20, "Sweep max. X Kerzen vor dem ersten Cross", minval = 0, group = G_CB)
+maxSweepToCross = input.int(30, "Max. Kerzen zwischen Sweep und Crossback", minval = 1, group = G_CB)
+maxCorrBars     = input.int(60, "Max. Dauer der Korrektur (Kerzen)", minval = 2, group = G_CB)
+
+const string G_ENT = "⑥ Entry"
+trigger      = input.string(TR_CROSS, "Entry-Trigger (Testvariante)", options = [TR_CROSS, TR_BOS, TR_RETEST], group = G_ENT)
+bosBars      = input.int(10, "Strukturbruch: max. Kerzen nach Crossback", minval = 1, group = G_ENT)
+retestZone   = input.string(ZN_EMAF, "Retest: Zone", options = [ZN_EMAF, ZN_EMAS], group = G_ENT)
+retestBars   = input.int(10, "Retest: max. Kerzen nach Crossback", minval = 1, group = G_ENT)
+orderType    = input.string(OT_MKT, "Ordertyp", options = [OT_MKT, OT_LMT], group = G_ENT)
+limitZone    = input.string(ZN_EMAF, "Limit: Rücklaufbereich", options = [ZN_EMAF, ZN_EMAS, ZN_RETR], group = G_ENT)
+limitRetrPct = input.float(50.0, "Limit: Retracement in Prozent", minval = 1, maxval = 99, step = 1, group = G_ENT)
+limitValid   = input.int(5, "Limit: gültig für Kerzen", minval = 1, group = G_ENT)
+
+const string G_SL = "⑦ Stop-Loss [CMC-Modell noch zu bestätigen]"
+slModel     = input.string(SL_B, "Stop-Modell (Testvariante)", options = [SL_A, SL_B, SL_C], group = G_SL)
+bufType     = input.string("Ticks", "Puffer-Typ für Modell B", options = ["Ticks", "ATR"], group = G_SL)
+bufTicks    = input.int(2, "Puffer in Ticks", minval = 0, group = G_SL)
+bufATR      = input.float(0.1, "Puffer in ATR", minval = 0, step = 0.05, group = G_SL)
+slATR       = input.float(1.5, "ATR-Multiplikator für Modell C", minval = 0.1, step = 0.1, group = G_SL)
+atrLen      = input.int(14, "ATR-Länge", minval = 1, group = G_SL)
+minRiskTick = input.int(4, "Min. Stop-Abstand in Ticks", minval = 1, group = G_SL)
+
+const string G_TP = "⑧ Take-Profit & Trade-Management"
+tpModel      = input.string(TP_RR, "Exit-Modell (Testvariante)", options = [TP_RR, TP_INT, TP_EXT, TP_SWING, TP_TRAIL, TP_EMA, TP_TIME], group = G_TP)
+rr           = input.float(2.0, "CRV bei fixem CRV (1 zu x)", options = [1.0, 1.5, 2.0, 3.0, 4.0, 5.0], group = G_TP)
+minTargetRR  = input.float(1.0, "Liquiditätsziele: Mindest-CRV", minval = 0.1, step = 0.1, group = G_TP)
+trailActR    = input.float(1.0, "Trailing: Aktivierung ab R", minval = 0, step = 0.1, group = G_TP)
+trailATR     = input.float(2.0, "Trailing: Abstand in ATR", minval = 0.1, step = 0.1, group = G_TP)
+timeExitBars = input.int(24, "Zeitbasiert: Exit nach X Kerzen", minval = 1, group = G_TP)
+usePartial   = input.bool(false, "Teilgewinnmitnahme TP1", group = G_TP)
+partialR     = input.float(1.0, "TP1 bei R", minval = 0.1, step = 0.1, group = G_TP)
+partialPct   = input.int(50, "TP1 Anteil in Prozent", minval = 1, maxval = 99, group = G_TP)
+useBE        = input.bool(false, "Break-even nach R-Multiplikator", group = G_TP)
+beR          = input.float(1.0, "Break-even ab R", minval = 0.1, step = 0.1, group = G_TP)
+useBEStruct  = input.bool(false, "Break-even nach strukturellem Ziel (nächste Liquidität)", group = G_TP)
+beInclCosts  = input.bool(true, "Break-even inklusive Gebühren und Slippage", group = G_TP)
+beOffTicks   = input.int(0, "Break-even: zusätzlicher Offset in Ticks", minval = 0, group = G_TP)
+maxHoldBars  = input.int(0, "Max. Haltedauer in Kerzen (0 = aus)", minval = 0, group = G_TP)
+useCloseWin  = input.bool(false, "Offene Positionen im Schließfenster schließen", group = G_TP)
+closeWin     = input.session("2145-2200", "Schließfenster (Zeit Berlin)", group = G_TP)
+
+const string G_SIZE = "⑨ Positionsgröße"
+riskPct    = input.float(0.5, "Max. Risiko pro Trade in Prozent der Equity", minval = 0.01, step = 0.05, group = G_SIZE)
+feePerUnit = input.float(0.0, "Gebühr pro Einheit oder Kontrakt, Roundturn (Kontowährung)", minval = 0, step = 0.01, group = G_SIZE)
+feePct     = input.float(0.10, "Gebühr Roundturn in Prozent vom Nominalwert", minval = 0, step = 0.01, group = G_SIZE)
+slipTicks  = input.int(2, "Erwartete Slippage Roundturn in Ticks", minval = 0, group = G_SIZE)
+qtyAuto    = input.bool(true, "Mindestgröße und Schritt automatisch: Krypto 0,001, sonst 1", group = G_SIZE, tooltip = "Aus = die beiden folgenden Felder gelten, z. B. für Börsen mit anderen Mengenschritten.")
+minQtyIn   = input.float(1.0, "Mindestpositionsgröße (bei Automatik aus)", minval = 0, step = 0.001, group = G_SIZE)
+qtyStepIn  = input.float(1.0, "Positionsschritt (bei Automatik aus)", minval = 0.00000001, step = 0.001, group = G_SIZE)
+maxLev     = input.float(10.0, "Max. Hebel Nominal zu Equity (0 = aus)", minval = 0, step = 1, group = G_SIZE, tooltip = "Muss zur Margin in den Strategie-Eigenschaften passen: Hebel = 100 / Margin-Prozent. Standard: Margin 10 Prozent = Hebel 10.")
+
+const string G_TIME = "⑩ Handelszeiten"
+useSessions = input.bool(false, "Session-Filter aktiv (aus = jederzeit)", group = G_TIME)
+sAsiaOn  = input.bool(true, "Asien (Zeit Tokio)", group = G_TIME, inline = "as")
+sessAsia = input.session("0900-1500", "", group = G_TIME, inline = "as")
+sEuOn    = input.bool(true, "Europa (Zeit Berlin)", group = G_TIME, inline = "eu")
+sessEu   = input.session("0900-1730", "", group = G_TIME, inline = "eu")
+sPreOn   = input.bool(false, "US-Premarket (Zeit New York)", group = G_TIME, inline = "pr")
+sessPre  = input.session("0400-0930", "", group = G_TIME, inline = "pr")
+sUsOn    = input.bool(true, "US-Haupthandel (Zeit New York)", group = G_TIME, inline = "us")
+sessUs   = input.session("0930-1600", "", group = G_TIME, inline = "us")
+sCustOn  = input.bool(false, "Individuell (Zeit Berlin)", group = G_TIME, inline = "cu")
+sessCust = input.session("1000-1200", "", group = G_TIME, inline = "cu")
+noWeekend = input.bool(false, "Wochenende ausschließen", group = G_TIME)
+exMon = input.bool(false, "Montag ausschließen", group = G_TIME)
+exTue = input.bool(false, "Dienstag ausschließen", group = G_TIME)
+exWed = input.bool(false, "Mittwoch ausschließen", group = G_TIME)
+exThu = input.bool(false, "Donnerstag ausschließen", group = G_TIME)
+exFri = input.bool(false, "Freitag ausschließen", group = G_TIME)
+blockBefore = input.int(0, "Sperre um Sessioneröffnung: Minuten davor", minval = 0, maxval = 240, group = G_TIME)
+blockAfter  = input.int(0, "Sperre um Sessioneröffnung: Minuten danach", minval = 0, maxval = 240, group = G_TIME)
+blkAsia = input.bool(false, "Sperre um Eröffnung Asien", group = G_TIME)
+blkEu   = input.bool(true, "Sperre um Eröffnung Europa", group = G_TIME)
+blkPre  = input.bool(false, "Sperre um Eröffnung US-Premarket", group = G_TIME)
+blkUs   = input.bool(true, "Sperre um Eröffnung US-Haupthandel", group = G_TIME)
+newsText   = input.text_area("", "News-Sperrzeiten: YYYY-MM-DD HH:MM in Zeit Berlin, je Zeile oder mit Semikolon getrennt", group = G_TIME)
+newsBefore = input.int(30, "News: Minuten davor", minval = 0, group = G_TIME)
+newsAfter  = input.int(30, "News: Minuten danach", minval = 0, group = G_TIME)
+useFomc  = input.bool(true, "FED-Entscheidungstag und Vortag sperren", group = G_TIME)
+fomcText = input.text_area("2024-01-31;2024-03-20;2024-05-01;2024-06-12;2024-07-31;2024-09-18;2024-11-07;2024-12-18;2025-01-29;2025-03-19;2025-05-07;2025-06-18;2025-07-30;2025-09-17;2025-10-29;2025-12-10;2026-01-28;2026-03-18;2026-04-29;2026-06-17;2026-07-29;2026-09-16;2026-10-28;2026-12-09;2027-01-27;2027-03-17;2027-04-28;2027-06-09;2027-07-28;2027-09-15;2027-11-17", "FED-Entscheidungstage YYYY-MM-DD", group = G_TIME)
+
+const string G_RISK = "⑪ Risikomanagement"
+dirMode        = input.string(DIR_BOTH, "Richtung", options = [DIR_BOTH, DIR_LONG, DIR_SHORT], group = G_RISK)
+maxDayLossPct  = input.float(2.0, "Max. Tagesverlust in Prozent (0 = aus)", minval = 0, step = 0.1, group = G_RISK)
+maxWeekLossPct = input.float(5.0, "Max. Wochenverlust in Prozent (0 = aus)", minval = 0, step = 0.1, group = G_RISK)
+maxTradesDay   = input.int(3, "Max. Trades pro Tag (0 = aus)", minval = 0, group = G_RISK)
+maxConsLoss    = input.int(3, "Max. Verlusttrades in Folge, danach Sperre bis Folgetag (0 = aus)", minval = 0, group = G_RISK, tooltip = "Gleichzeitig offene Positionen: je Chart maximal 1 (pyramiding = 0). Symbolübergreifend begrenzt der Server mit MAX_OPEN_TRADES.")
+
+const string G_FIL = "⑫ Optionale Analysefilter (nicht Teil der CMC-Basis)"
+fEma200  = input.bool(false, "EMA 200 Daily: Long nur darüber, Short nur darunter", group = G_FIL)
+fVwapD   = input.bool(false, "Daily VWAP: Long nur darüber, Short nur darunter", group = G_FIL)
+fVwapW   = input.bool(false, "Weekly VWAP: Long nur darüber, Short nur darunter", group = G_FIL)
+fAdx     = input.bool(false, "ADX mindestens / ADX-Länge", group = G_FIL, inline = "adx")
+adxMin   = input.float(20.0, "", group = G_FIL, inline = "adx")
+adxLen   = input.int(14, "", minval = 1, group = G_FIL, inline = "adx")
+fAtr     = input.bool(false, "ATR in Prozent vom Kurs: von / bis", group = G_FIL, inline = "atr")
+atrPctMin = input.float(0.1, "", step = 0.05, group = G_FIL, inline = "atr")
+atrPctMax = input.float(5.0, "", step = 0.1, group = G_FIL, inline = "atr")
+fRelVol  = input.bool(false, "Relative Volatilität (ATR zu SMA100 der ATR): von / bis", group = G_FIL, inline = "rv")
+rvMin    = input.float(0.7, "", step = 0.05, group = G_FIL, inline = "rv")
+rvMax    = input.float(2.0, "", step = 0.05, group = G_FIL, inline = "rv")
+fVol     = input.bool(false, "Volumen größer SMA mal Faktor / SMA-Länge", group = G_FIL, inline = "vol")
+volMult  = input.float(1.0, "", step = 0.1, group = G_FIL, inline = "vol")
+volLen   = input.int(20, "", minval = 1, group = G_FIL, inline = "vol")
+fSlope   = input.bool(false, "Steigung EMA langsam mindestens (ATR) / über Kerzen", group = G_FIL, inline = "sl")
+slopeMin = input.float(0.1, "", step = 0.05, group = G_FIL, inline = "sl")
+slopeLen = input.int(5, "", minval = 1, group = G_FIL, inline = "sl")
+fDist    = input.bool(false, "EMA-Abstand beim Signal mindestens (ATR)", group = G_FIL, inline = "di")
+distMin  = input.float(0.1, "", step = 0.05, group = G_FIL, inline = "di")
+volLow   = input.float(0.8, "Auswertung: Volatilitätsregime niedrig unter", step = 0.05, group = G_FIL)
+volHigh  = input.float(1.2, "Auswertung: Volatilitätsregime hoch über", step = 0.05, group = G_FIL)
+
+const string G_VAL = "⑬ Validierung (chronologischer Split der verfügbaren Daten)"
+startDate  = input.time(timestamp("2015-01-01T00:00:00"), "Testzeitraum Start", group = G_VAL)
+endDate    = input.time(timestamp("2035-12-31T00:00:00"), "Testzeitraum Ende", group = G_VAL)
+devPct     = input.float(60.0, "Entwicklung in Prozent", minval = 0, maxval = 100, group = G_VAL)
+valPct     = input.float(20.0, "Validierung in Prozent", minval = 0, maxval = 100, group = G_VAL)
+tradePhase = input.string(PH_ALL, "Handeln in Phase", options = [PH_ALL, PH_DEV, PH_VAL, PH_OOS, PH_DV], group = G_VAL)
+
+const string G_VIS = "⑭ Darstellung"
+showLevels   = input.bool(true, "Liquiditätslevel", group = G_VIS)
+showPivots   = input.bool(true, "Bestätigte Swing-Punkte", group = G_VIS)
+showSweeps   = input.bool(true, "Erkannte Sweeps", group = G_VIS)
+showRejects  = input.bool(true, "Abgelehnte Signale mit Grund", group = G_VIS)
+showRegimeRj = input.bool(false, "Auch verworfene Setups ohne passendes Regime", group = G_VIS)
+showRegime   = input.bool(true, "Regime-Hintergrund", group = G_VIS)
+showNoTrade  = input.bool(true, "No-Trade-Bereiche", group = G_VIS)
+showDash     = input.bool(true, "Dashboard", group = G_VIS)
+
+const string G_WH = "⑮ Webhook"
+instTag = input.string("", "Instanz-Kennung", group = G_WH, tooltip = "Nur nötig, wenn mehrere Instanzen mit derselben Variante auf demselben Symbol und Timeframe laufen (z. B. andere Pivot-Längen). Jede Instanz bekommt dann eine eigene Kennung, damit der Server sie getrennt auswertet.")
+
+// ════════════════════════════════════════════════════════════════════════════
+//  TYPEN
+// ════════════════════════════════════════════════════════════════════════════
+type Level
+    float price
+    int   pbar
+    bool  isExt   = false
+    bool  isEqual = false
+    line  ln      = na
+
+type SweepState
+    float level       = na
+    int   pierceBar   = na
+    float extreme     = na
+    int   lastBar     = na
+    float lastExtreme = na
+
+type Setup
+    int   state        = 0
+    int   startBar     = na
+    bool  sweepBefore  = false
+    bool  sweepDuring  = false
+    int   barBefore    = na
+    float extBefore    = na
+    int   barDuring    = na
+    float extDuring    = na
+    int   crossBar     = na
+    float bosLevel     = na
+    int   usedSweepBar = na
+    int   relBar       = na
+    float relExt       = na
+    int   legBars      = na
+    float legSpread    = na
+
+method resetPending(SweepState st) =>
+    st.level     := na
+    st.pierceBar := na
+    st.extreme   := na
+
+// ════════════════════════════════════════════════════════════════════════════
+//  BASISBERECHNUNGEN
+// ════════════════════════════════════════════════════════════════════════════
+float tick = syminfo.mintick
+float pv   = syminfo.pointvalue
+float emaF = ta.ema(close, lenF)
+float emaS = ta.ema(close, lenS)
+float atr  = ta.atr(atrLen)
+
+if barstate.isfirst and timeframe.in_seconds(htfTF) < timeframe.in_seconds()
+    runtime.error("Trend-Timeframe muss mindestens so groß wie der Chart-Timeframe sein.")
+
+// Marktstruktur aus bestätigten Pivots: 1 = HH+HL, -1 = LH+LL, 0 = keine. Rückgabe der Vorkerze.
+f_structure(int l, int r) =>
+    float ph = ta.pivothigh(high, l, r)
+    float pl = ta.pivotlow(low, l, r)
+    var float lph = na
+    var float pph = na
+    var float lpl = na
+    var float ppl = na
+    if not na(ph)
+        pph := lph
+        lph := ph
+    if not na(pl)
+        ppl := lpl
+        lpl := pl
+    int st = lph > pph and lpl > ppl ? 1 : lph < pph and lpl < ppl ? -1 : 0
+    st[1]
+
+// Höherer Timeframe ohne Look-ahead: nur abgeschlossene Kerzen
+float htfF      = request.security(syminfo.tickerid, htfTF, ta.ema(close, lenF)[1], lookahead = barmerge.lookahead_on)
+float htfS      = request.security(syminfo.tickerid, htfTF, ta.ema(close, lenS)[1], lookahead = barmerge.lookahead_on)
+int   htfStruct = request.security(syminfo.tickerid, htfTF, f_structure(extLeft, extRight), lookahead = barmerge.lookahead_on)
+int   chStruct  = f_structure(extLeft, extRight)
+bool  htfLongOk  = not useHTF or htfF > htfS
+bool  htfShortOk = not useHTF or htfF < htfS
+
+// Optionale Filterwerte (immer berechnet, nur bei Aktivierung verwendet)
+float ema200D  = request.security(syminfo.tickerid, "D", ta.ema(close, 200)[1], lookahead = barmerge.lookahead_on)
+float vwapD    = ta.vwap(hlc3, timeframe.change("D"))
+float vwapW    = ta.vwap(hlc3, timeframe.change("W"))
+[diPlus, diMinus, adxV] = ta.dmi(adxLen, adxLen)
+float atrPct   = atr / close * 100
+float relVol   = atr / ta.sma(atr, 100)
+float volSma   = ta.sma(volume, volLen)
+float slopeATR = (emaS - emaS[slopeLen]) / atr
+
+// Mindestgröße und Positionsschritt (automatisch nach Symboltyp oder manuell)
+float minQty  = qtyAuto ? (syminfo.type == "crypto" ? 0.001 : 1.0) : minQtyIn
+float qtyStep = qtyAuto ? (syminfo.type == "crypto" ? 0.001 : 1.0) : qtyStepIn
+
+// Währungsumrechnung Symbolwährung → Kontowährung
+float fx = request.currency_rate(syminfo.currency, strategy.account_currency, ignore_invalid_currency = true)
+
+// ─── EMA-Kreuzungen und Trendbein ────────────────────────────────────────────
+bool  crossUp  = ta.crossover(emaF, emaS)
+bool  crossDn  = ta.crossunder(emaF, emaS)
+float crossCnt = math.sum(crossUp or crossDn ? 1 : 0, regLookback)
+float emaDistA = math.abs(emaF - emaS) / atr
+
+var int   bullBars   = 0
+var int   bearBars   = 0
+var float bullSpread = 0.0
+var float bearSpread = 0.0
+if emaF > emaS
+    bullBars   += 1
+    bullSpread := math.max(bullSpread, nz(emaDistA))
+else
+    bullBars   := 0
+    bullSpread := 0.0
+if emaF < emaS
+    bearBars   += 1
+    bearSpread := math.max(bearSpread, nz(emaDistA))
+else
+    bearBars   := 0
+    bearSpread := 0.0
+
+// ─── Marktregime [Testparameter] ────────────────────────────────────────────
+int  structDir     = structSrc == ST_HTF ? htfStruct : structSrc == ST_CHART ? chStruct : 0
+bool structLongOk  = structSrc == ST_OFF or structDir == 1
+bool structShortOk = structSrc == ST_OFF or structDir == -1
+bool chop          = crossCnt > maxCrosses
+bool bullRegime    = not chop and bullBars >= minTrendBars and bullSpread >= minSpreadATR and structLongOk and htfLongOk
+bool bearRegime    = not chop and bearBars >= minTrendBars and bearSpread >= minSpreadATR and structShortOk and htfShortOk
+int  regime        = bullRegime ? 1 : bearRegime ? -1 : 0
+
+// ════════════════════════════════════════════════════════════════════════════
+//  LIQUIDITÄTSLEVEL (bestätigte Pivots)
+// ════════════════════════════════════════════════════════════════════════════
+float phInt = ta.pivothigh(high, intLeft, intRight)
+float plInt = ta.pivotlow(low, intLeft, intRight)
+float phExt = ta.pivothigh(high, extLeft, extRight)
+float plExt = ta.pivotlow(low, extLeft, extRight)
+
+var float lastIntPH = na
+var float lastIntPL = na
+var float lastExtPH = na
+var float lastExtPL = na
+
+var array<Level> highsArr = array.new<Level>()
+var array<Level> lowsArr  = array.new<Level>()
+
+f_addLevel(array<Level> arr, float p, int pb, bool ext, float tol, color col) =>
+    int found = -1
+    if arr.size() > 0
+        for i = 0 to arr.size() - 1
+            if arr.get(i).pbar == pb
+                found := i
+    if found >= 0
+        if ext
+            Level ex = arr.get(found)
+            ex.isExt := true
+            if not na(ex.ln)
+                ex.ln.set_width(2)
+    else
+        Level nl = Level.new(p, pb, ext, false, na)
+        if arr.size() > 0
+            for l in arr
+                if math.abs(l.price - p) <= tol
+                    l.isEqual  := true
+                    nl.isEqual := true
+        if showLevels
+            nl.ln := line.new(pb, p, bar_index, p, color = col, width = ext ? 2 : 1, style = line.style_dotted)
+        arr.push(nl)
+        if arr.size() > maxLevels
+            Level old = arr.shift()
+            if not na(old.ln)
+                old.ln.delete()
+    true
+
+float eqTol = eqTolATR * atr
+if not na(phInt)
+    lastIntPH := phInt
+    f_addLevel(highsArr, phInt, bar_index - intRight, false, eqTol, color.new(color.red, 30))
+if not na(plInt)
+    lastIntPL := plInt
+    f_addLevel(lowsArr, plInt, bar_index - intRight, false, eqTol, color.new(color.green, 30))
+if not na(phExt)
+    lastExtPH := phExt
+    f_addLevel(highsArr, phExt, bar_index - extRight, true, eqTol, color.new(color.red, 0))
+if not na(plExt)
+    lastExtPL := plExt
+    f_addLevel(lowsArr, plExt, bar_index - extRight, true, eqTol, color.new(color.green, 0))
+
+// ════════════════════════════════════════════════════════════════════════════
+//  LIQUIDITÄTSSWEEP
+// ════════════════════════════════════════════════════════════════════════════
+f_eligible(Level l) =>
+    switch liqType
+        LIQ_INT => not l.isExt
+        LIQ_EXT => l.isExt
+        LIQ_EQ  => l.isEqual
+        => true
+
+// isLow = true: Sell-Side-Liquidität (bullischer Sweep), sonst Buy-Side (bärischer Sweep)
+f_processSweep(array<Level> arr, SweepState st, bool isLow, float minPen, float maxOver) =>
+    bool confirmed = false
+    if not na(st.pierceBar)
+        st.extreme := isLow ? math.min(st.extreme, low) : math.max(st.extreme, high)
+    float cand = na
+    if arr.size() > 0
+        for i = arr.size() - 1 to 0
+            Level l = arr.get(i)
+            bool tooOld  = bar_index - l.pbar > maxAge
+            bool pierced = isLow ? low < l.price - minPen : high > l.price + minPen
+            if tooOld
+                if not na(l.ln)
+                    l.ln.delete()
+                arr.remove(i)
+            else if pierced
+                if not na(l.ln)
+                    l.ln.set_x2(bar_index)
+                    l.ln.set_style(line.style_solid)
+                arr.remove(i)
+                if f_eligible(l)
+                    if na(cand) or (isLow ? l.price < cand : l.price > cand)
+                        cand := l.price
+            else if not na(l.ln)
+                l.ln.set_x2(bar_index)
+    if not na(cand)
+        bool deeper = na(st.level) or (isLow ? cand < st.level : cand > st.level)
+        if deeper
+            st.level     := cand
+            st.pierceBar := bar_index
+            st.extreme   := isLow ? low : high
+    if not na(st.pierceBar)
+        float over      = isLow ? st.level - st.extreme : st.extreme - st.level
+        bool  reclaimed = isLow ? close > st.level : close < st.level
+        if not na(maxOver) and over > maxOver
+            st.resetPending()
+        else if reclaimed
+            confirmed      := true
+            st.lastBar     := bar_index
+            st.lastExtreme := st.extreme
+            st.resetPending()
+        else if bar_index - st.pierceBar >= reclaimBars
+            st.resetPending()
+    confirmed
+
+var SweepState bullSw = SweepState.new()
+var SweepState bearSw = SweepState.new()
+float minPen   = math.max(minPenTicks * tick, minPenATR * atr)
+float maxOverT = maxOverTicks > 0 ? maxOverTicks * tick : na
+float maxOverA = maxOverATR > 0 ? maxOverATR * atr : na
+float maxOver  = na(maxOverT) ? maxOverA : na(maxOverA) ? maxOverT : math.min(maxOverT, maxOverA)
+bool bullSweepNow = f_processSweep(lowsArr, bullSw, true, minPen, maxOver)
+bool bearSweepNow = f_processSweep(highsArr, bearSw, false, minPen, maxOver)
+
+// ════════════════════════════════════════════════════════════════════════════
+//  CROSSBACK-STATEMACHINE (je Richtung)
+//  Zustand 0 = wartet, 1 = Korrektur läuft, 2 = wartet auf Strukturbruch,
+//  3 = wartet auf korrektiven Retest
+// ════════════════════════════════════════════════════════════════════════════
+method step(Setup s, int dir, bool counterCross, bool backCross, bool sweepNow, SweepState sw, int regPrev, int legBarsPrev, float legSpreadPrev, float bosRef) =>
+    bool   fire = false
+    string rej  = ""
+    if s.state == 2
+        if counterCross
+            rej     := "Gegen-Cross vor Strukturbruch"
+            s.state := 0
+        else if (dir == 1 ? close > s.bosLevel : close < s.bosLevel)
+            fire    := true
+            s.state := 0
+        else if bar_index - s.crossBar >= bosBars
+            rej     := "Kein Strukturbruch"
+            s.state := 0
+    else if s.state == 3
+        float zone = retestZone == ZN_EMAF ? emaF : emaS
+        if counterCross
+            rej     := "Gegen-Cross vor Retest"
+            s.state := 0
+        else if (dir == 1 ? low <= s.relExt : high >= s.relExt)
+            rej     := "Sweep-Extrem vor Retest verletzt"
+            s.state := 0
+        else if (dir == 1 ? low <= zone and close > zone : high >= zone and close < zone)
+            fire    := true
+            s.state := 0
+        else if bar_index - s.crossBar >= retestBars
+            rej     := "Kein Retest"
+            s.state := 0
+    else if s.state == 1
+        if sweepNow and bar_index > s.startBar
+            s.sweepDuring := true
+            s.barDuring   := bar_index
+            s.extDuring   := na(s.extDuring) ? sw.lastExtreme : dir == 1 ? math.min(s.extDuring, sw.lastExtreme) : math.max(s.extDuring, sw.lastExtreme)
+        if backCross
+            bool okB = s.sweepBefore and (sweepMode == SW_BEFORE or sweepMode == SW_WINDOW)
+            bool okD = s.sweepDuring and (sweepMode == SW_DURING or sweepMode == SW_WINDOW)
+            if okB and okD
+                s.relBar := s.barDuring
+                s.relExt := dir == 1 ? math.min(s.extBefore, s.extDuring) : math.max(s.extBefore, s.extDuring)
+            else if okD
+                s.relBar := s.barDuring
+                s.relExt := s.extDuring
+            else if okB
+                s.relBar := s.barBefore
+                s.relExt := s.extBefore
+            if not (okB or okD)
+                rej     := "Kein Sweep: " + sweepMode
+                s.state := 0
+            else if bar_index - s.relBar > maxSweepToCross
+                rej     := "Sweep zu lange her"
+                s.state := 0
+            else if not na(s.usedSweepBar) and s.relBar == s.usedSweepBar
+                rej     := "Sweep bereits verwendet"
+                s.state := 0
+            else if trigger == TR_CROSS
+                fire    := true
+                s.state := 0
+            else if trigger == TR_BOS
+                s.crossBar := bar_index
+                s.bosLevel := bosRef
+                if na(bosRef)
+                    rej     := "Kein BOS-Level"
+                    s.state := 0
+                else if (dir == 1 ? close > bosRef : close < bosRef)
+                    fire    := true
+                    s.state := 0
+                else
+                    s.state := 2
+            else
+                s.crossBar := bar_index
+                s.state    := 3
+        else if bar_index - s.startBar > maxCorrBars
+            rej     := "Korrektur zu lang"
+            s.state := 0
+    if fire
+        s.usedSweepBar := s.relBar
+    // Neues Setup starten (auch direkt nach einem Abbruch auf derselben Kerze)
+    if s.state == 0 and counterCross and not fire
+        if regPrev == dir
+            s.state       := 1
+            s.startBar    := bar_index
+            s.legBars     := legBarsPrev
+            s.legSpread   := legSpreadPrev
+            s.sweepBefore := not na(sw.lastBar) and bar_index - sw.lastBar <= sweepBeforeBars
+            s.barBefore   := s.sweepBefore ? sw.lastBar : na
+            s.extBefore   := s.sweepBefore ? sw.lastExtreme : na
+            s.sweepDuring := false
+            s.barDuring   := na
+            s.extDuring   := na
+        else if showRegimeRj and rej == ""
+            rej := dir == 1 ? "Kein bullisches Regime" : "Kein bärisches Regime"
+    [fire, rej]
+
+var Setup longSet  = Setup.new()
+var Setup shortSet = Setup.new()
+[fireL, rejL] = longSet.step(1, crossDn, crossUp, bullSweepNow, bullSw, regime[1], bullBars[1], bullSpread[1], lastIntPH)
+[fireS, rejS] = shortSet.step(-1, crossUp, crossDn, bearSweepNow, bearSw, regime[1], bearBars[1], bearSpread[1], lastIntPL)
+
+// ════════════════════════════════════════════════════════════════════════════
+//  HANDELSZEITEN (geprüft wird der Einstiegszeitpunkt = Schluss der Signalkerze)
+// ════════════════════════════════════════════════════════════════════════════
+f_parseMin(string s, int pos) => int(str.tonumber(str.substring(s, pos, pos + 2))) * 60 + int(str.tonumber(str.substring(s, pos + 2, pos + 4)))
+
+f_inWin(int ts, int startM, int endM, string tz) =>
+    int m = hour(ts, tz) * 60 + minute(ts, tz)
+    startM <= endM ? m >= startM and m < endM : m >= startM or m < endM
+
+f_inSess(int ts, string sess, string tz) => f_inWin(ts, f_parseMin(sess, 0), f_parseMin(sess, 5), tz)
+
+f_nearOpen(int ts, string sess, string tz) =>
+    int o = f_parseMin(sess, 0)
+    blockBefore + blockAfter > 0 and f_inWin(ts, (o - blockBefore + 1440) % 1440, (o + blockAfter) % 1440, tz)
+
+f_dayKey(int ts) => year(ts, "Europe/Berlin") * 10000 + month(ts, "Europe/Berlin") * 100 + dayofmonth(ts, "Europe/Berlin")
+
+int tEntry = nz(time_close, time + timeframe.in_seconds() * 1000)
+
+bool inAsia = f_inSess(tEntry, sessAsia, "Asia/Tokyo")
+bool inEu   = f_inSess(tEntry, sessEu, "Europe/Berlin")
+bool inPre  = f_inSess(tEntry, sessPre, "America/New_York")
+bool inUs   = f_inSess(tEntry, sessUs, "America/New_York")
+bool inCust = f_inSess(tEntry, sessCust, "Europe/Berlin")
+string sessName = inUs ? "US" : inPre ? "US-Pre" : inEu ? "Europa" : inAsia ? "Asien" : "Sonstige"
+
+bool anySessOn   = sAsiaOn or sEuOn or sPreOn or sUsOn or sCustOn
+bool sessOk      = not useSessions or not anySessOn or (sAsiaOn and inAsia) or (sEuOn and inEu) or (sPreOn and inPre) or (sUsOn and inUs) or (sCustOn and inCust)
+bool nearAsia    = f_nearOpen(tEntry, sessAsia, "Asia/Tokyo")
+bool nearEu      = f_nearOpen(tEntry, sessEu, "Europe/Berlin")
+bool nearPre     = f_nearOpen(tEntry, sessPre, "America/New_York")
+bool nearUs      = f_nearOpen(tEntry, sessUs, "America/New_York")
+bool inOpenBlock = (blkAsia and nearAsia) or (blkEu and nearEu) or (blkPre and nearPre) or (blkUs and nearUs)
+
+int  dow         = dayofweek(tEntry, "Europe/Berlin")
+int  entryDay    = f_dayKey(tEntry)
+bool dayExcluded = (noWeekend and (dow == dayofweek.saturday or dow == dayofweek.sunday)) or (exMon and dow == dayofweek.monday) or (exTue and dow == dayofweek.tuesday) or (exWed and dow == dayofweek.wednesday) or (exThu and dow == dayofweek.thursday) or (exFri and dow == dayofweek.friday)
+
+f_strip(string s) =>
+    string t = s
+    while str.length(t) > 0 and str.startswith(t, " ")
+        t := str.substring(t, 1)
+    t
+
+var array<int> newsT    = array.new<int>()
+var array<int> fomcKeys = array.new<int>()
+if barstate.isfirst
+    for item in str.split(str.replace_all(newsText, "\n", ";"), ";")
+        string t = f_strip(item)
+        if str.length(t) >= 16
+            int y  = int(str.tonumber(str.substring(t, 0, 4)))
+            int mo = int(str.tonumber(str.substring(t, 5, 7)))
+            int d  = int(str.tonumber(str.substring(t, 8, 10)))
+            int h  = int(str.tonumber(str.substring(t, 11, 13)))
+            int mi = int(str.tonumber(str.substring(t, 14, 16)))
+            if not na(y) and not na(mo) and not na(d) and not na(h) and not na(mi)
+                newsT.push(timestamp("Europe/Berlin", y, mo, d, h, mi))
+    for item in str.split(str.replace_all(fomcText, "\n", ";"), ";")
+        string t = f_strip(item)
+        if str.length(t) >= 10
+            int y  = int(str.tonumber(str.substring(t, 0, 4)))
+            int mo = int(str.tonumber(str.substring(t, 5, 7)))
+            int d  = int(str.tonumber(str.substring(t, 8, 10)))
+            if not na(y) and not na(mo) and not na(d)
+                fomcKeys.push(y * 10000 + mo * 100 + d)
+                int prevDay = timestamp("Europe/Berlin", y, mo, d, 12, 0) - 86400000
+                fomcKeys.push(f_dayKey(prevDay))
+
+bool inNews = false
+if newsT.size() > 0
+    for nt in newsT
+        if tEntry >= nt - newsBefore * 60000 and tEntry <= nt + newsAfter * 60000
+            inNews := true
+bool inFomc = useFomc and fomcKeys.includes(entryDay)
+
+// Validierungsphasen auf Basis der tatsächlich verfügbaren Daten
+var int firstTime = time
+int    effStart = math.max(startDate, firstTime)
+int    effEnd   = math.min(endDate, last_bar_time)
+float  span     = math.max(effEnd - effStart, 1)
+float  frac     = (tEntry - effStart) / span
+string phase    = tEntry < startDate or tEntry > endDate ? "OUT" : frac < devPct / 100 ? "DEV" : frac < (devPct + valPct) / 100 ? "VAL" : "OOS"
+bool   phaseOk  = phase != "OUT" and (tradePhase == PH_ALL or (tradePhase == PH_DEV and phase == "DEV") or (tradePhase == PH_VAL and phase == "VAL") or (tradePhase == PH_OOS and phase == "OOS") or (tradePhase == PH_DV and (phase == "DEV" or phase == "VAL")))
+
+string timeBlock = not phaseOk ? "Außerhalb Testphase" : dayExcluded ? "Wochentag gesperrt" : inFomc ? "FED-Sperrtag" : inNews ? "News-Sperre" : inOpenBlock ? "Sperre um Sessioneröffnung" : not sessOk ? "Außerhalb Session" : ""
+
+// ════════════════════════════════════════════════════════════════════════════
+//  AKTIVER TRADE (Zustand)
+// ════════════════════════════════════════════════════════════════════════════
+var string actId        = ""
+var string actSigId     = ""
+var int    actDir       = 0
+var float  actEntry     = na
+var float  actFill      = na
+var float  actStop      = na
+var float  actTP        = na
+var float  actTP1       = na
+var float  actRisk      = na
+var float  actRiskMoney = na
+var float  actBELvl     = na
+var int    actSigBar    = na
+var int    actFillBar   = na
+var bool   actPending   = false
+var bool   actIsLimit   = false
+var bool   actDoneSeen  = false
+var bool   tp1Done      = false
+var bool   beDone       = false
+var float  initQty      = na
+var int    sigCount     = 0
+
+// ════════════════════════════════════════════════════════════════════════════
+//  STATISTIK UND RISIKOSPERREN (unabhängig von der Signalgenerierung)
+// ════════════════════════════════════════════════════════════════════════════
+const float BE_TOL = 0.05
+var map<string, float> riskMap = map.new<string, float>()
+var array<float> rList    = array.new<float>()
+var array<float> holdList = array.new<float>()
+var array<float> maeList  = array.new<float>()
+var array<float> mfeList  = array.new<float>()
+var int    processed   = 0
+var string curId       = ""
+var float  curR        = 0.0
+var float  curMAE      = 0.0
+var float  curMFE      = 0.0
+var int    curEntryBar = na
+var int    curExitBar  = na
+var float  cumR        = 0.0
+var float  peakR       = 0.0
+var float  maxDDR      = 0.0
+var int    streak      = 0
+var int    maxStreak   = 0
+var int    streakLock  = 0
+
+if strategy.closedtrades > processed
+    for i = processed to strategy.closedtrades - 1
+        string eid = strategy.closedtrades.entry_id(i)
+        if eid == actId
+            actDoneSeen := true
+        float rk = riskMap.contains(eid) ? riskMap.get(eid) : na
+        if not na(rk) and rk > 0
+            if eid != curId
+                curId       := eid
+                curR        := 0.0
+                curMAE      := 0.0
+                curMFE      := 0.0
+                curEntryBar := strategy.closedtrades.entry_bar_index(i)
+            curR       += strategy.closedtrades.profit(i) / rk
+            curMAE     := math.max(curMAE, math.abs(strategy.closedtrades.max_drawdown(i)) / rk)
+            curMFE     := math.max(curMFE, math.abs(strategy.closedtrades.max_runup(i)) / rk)
+            curExitBar := strategy.closedtrades.exit_bar_index(i)
+    processed := strategy.closedtrades
+
+if curId != "" and strategy.position_size == 0
+    rList.push(curR)
+    holdList.push(float(curExitBar - curEntryBar))
+    maeList.push(curMAE)
+    mfeList.push(curMFE)
+    cumR   += curR
+    peakR  := math.max(peakR, cumR)
+    maxDDR := math.max(maxDDR, peakR - cumR)
+    if curR < -BE_TOL
+        streak     += 1
+        streakLock += 1
+        maxStreak  := math.max(maxStreak, streak)
+    else if curR > BE_TOL
+        streak     := 0
+        streakLock := 0
+    curId := ""
+
+int barDay   = f_dayKey(time)
+int dowBar   = dayofweek(time, "Europe/Berlin")
+int mondayTs = timestamp("Europe/Berlin", year(time, "Europe/Berlin"), month(time, "Europe/Berlin"), dayofmonth(time, "Europe/Berlin"), 12, 0) - ((dowBar + 5) % 7) * 86400000
+int weekKey  = f_dayKey(mondayTs)
+var float dayStartEq  = strategy.initial_capital
+var float weekStartEq = strategy.initial_capital
+var int   tradesToday = 0
+if barDay != barDay[1]
+    dayStartEq  := strategy.equity
+    tradesToday := 0
+    streakLock  := 0
+if weekKey != weekKey[1]
+    weekStartEq := strategy.equity
+float  dayLossPct  = (dayStartEq - strategy.equity) / dayStartEq * 100
+float  weekLossPct = (weekStartEq - strategy.equity) / weekStartEq * 100
+// Verlustsperren beenden auch offene Limit-Orders; das Trade-Limit sperrt nur neue Signale
+string lossBlock   = maxDayLossPct > 0 and dayLossPct >= maxDayLossPct ? "Tagesverlust-Limit" : maxWeekLossPct > 0 and weekLossPct >= maxWeekLossPct ? "Wochenverlust-Limit" : maxConsLoss > 0 and streakLock >= maxConsLoss ? "Verlustserie-Sperre" : ""
+string riskBlock   = lossBlock != "" ? lossBlock : maxTradesDay > 0 and tradesToday >= maxTradesDay ? "Max. Trades pro Tag" : ""
+
+// ════════════════════════════════════════════════════════════════════════════
+//  HILFSFUNKTIONEN: JSON, Ziele, Filter, Orderplan
+// ════════════════════════════════════════════════════════════════════════════
+f_n(float x) => na(x) ? "null" : str.tostring(x, "#.##########")
+f_s(string x) => DQ + str.replace_all(str.replace_all(x, BS, BS + BS), DQ, BS + DQ) + DQ
+f_kv(string k, string v) => f_s(k) + ":" + v
+
+string symId = syminfo.prefix + ":" + syminfo.ticker
+
+// Variantenkürzel: macht Signal-IDs eindeutig, wenn mehrere Varianten auf demselben Chart laufen
+string swCode  = sweepMode == SW_BEFORE ? "V" : sweepMode == SW_DURING ? "K" : "F"
+string trCode  = trigger == TR_CROSS ? "C" : trigger == TR_BOS ? "B" : retestZone == ZN_EMAF ? "RF" : "RS"
+string otCode  = orderType == OT_MKT ? "M" : limitZone == ZN_EMAF ? "LF" : limitZone == ZN_EMAS ? "LS" : "LR"
+string slCode  = slModel == SL_A ? "A" : slModel == SL_B ? "B" : "C"
+string tpCode  = tpModel == TP_RR ? "RR" + str.tostring(rr) : tpModel == TP_INT ? "INT" : tpModel == TP_EXT ? "EXT" : tpModel == TP_SWING ? "SWG" : tpModel == TP_TRAIL ? "TRL" : tpModel == TP_EMA ? "EMA" : "TIME"
+string varCode = swCode + trCode + otCode + slCode + tpCode + (instTag != "" ? "-" + instTag : "")
+// Klartext des Entry-Triggers (beim Retest mit Zone, damit beide Retest-Varianten getrennt ausgewertet werden)
+string trigTxt = trigger == TR_RETEST ? trigger + " an " + retestZone : trigger
+
+// Nächstes noch nicht abgeholtes Liquiditätslevel jenseits von px (extOnly = nur externe Level)
+f_nearest(array<Level> arr, float px, int dir, bool extOnly) =>
+    float best = na
+    if arr.size() > 0
+        for l in arr
+            if (not extOnly or l.isExt) and (dir == 1 ? l.price > px : l.price < px)
+                if na(best) or (dir == 1 ? l.price < best : l.price > best)
+                    best := l.price
+    best
+
+f_filters(int dir) =>
+    string r = ""
+    if fEma200 and not na(ema200D) and (dir == 1 ? close < ema200D : close > ema200D)
+        r := "EMA 200 Daily"
+    else if fVwapD and not na(vwapD) and (dir == 1 ? close < vwapD : close > vwapD)
+        r := "Daily VWAP"
+    else if fVwapW and not na(vwapW) and (dir == 1 ? close < vwapW : close > vwapW)
+        r := "Weekly VWAP"
+    else if fAdx and (na(adxV) or adxV < adxMin)
+        r := "ADX"
+    else if fAtr and (na(atrPct) or atrPct < atrPctMin or atrPct > atrPctMax)
+        r := "ATR"
+    else if fRelVol and (na(relVol) or relVol < rvMin or relVol > rvMax)
+        r := "Relative Volatilität"
+    else if fVol and (na(volSma) or volume <= volSma * volMult)
+        r := "Volumen"
+    else if fSlope and (na(slopeATR) or (dir == 1 ? slopeATR < slopeMin : slopeATR > -slopeMin))
+        r := "EMA-Steigung"
+    else if fDist and (na(emaDistA) or emaDistA < distMin)
+        r := "EMA-Abstand"
+    r
+
+// Orderplan: [ok, Grund, Entry, Stop, TP, TP1, Menge, Risiko in Kontowährung, Limitpreis, BE-Level]
+f_plan(int dir, float sweepExt) =>
+    bool   ok      = true
+    string why     = ""
+    bool   isLimit = orderType == OT_LMT
+    float  zonePx  = limitZone == ZN_EMAF ? emaF : limitZone == ZN_EMAS ? emaS : close - dir * limitRetrPct / 100 * math.abs(close - sweepExt)
+    float  limitPx = dir == 1 ? math.min(zonePx, close) : math.max(zonePx, close)
+    float  entry   = isLimit ? limitPx : close
+    float  buf     = bufType == "Ticks" ? bufTicks * tick : bufATR * atr
+    float  stop    = slModel == SL_A ? sweepExt - dir * tick : slModel == SL_B ? sweepExt - dir * buf : entry - dir * slATR * atr
+    float  riskDist = dir * (entry - stop)
+    float  tp        = na
+    float  tp1       = na
+    float  qty       = 0.0
+    float  riskMoney = 0.0
+    if na(fx) or fx <= 0
+        ok  := false
+        why := "Keine Währungsumrechnung"
+    else if na(stop) or na(riskDist) or riskDist <= minRiskTick * tick
+        ok  := false
+        why := "Stop ungültig oder zu eng"
+    else
+        float lossPerUnit = (riskDist * pv + entry * pv * feePct / 100 + slipTicks * tick * pv) * fx + feePerUnit
+        float qtyRisk     = strategy.equity * riskPct / 100 / lossPerUnit
+        float qtyLev      = maxLev > 0 ? strategy.equity * maxLev / (entry * pv * fx) : qtyRisk
+        float qtyRaw      = math.min(qtyRisk, qtyLev)
+        qty       := math.round(math.floor(qtyRaw / qtyStep) * qtyStep, 8)
+        riskMoney := qty * lossPerUnit
+        if qty <= 0 or qty < minQty
+            ok  := false
+            why := qtyLev < qtyRisk ? "Hebel- oder Margin-Limit" : "Positionsgröße unter Minimum"
+        if tpModel == TP_RR
+            tp := entry + dir * rr * riskDist
+        else if tpModel == TP_INT
+            tp := f_nearest(dir == 1 ? highsArr : lowsArr, entry, dir, false)
+        else if tpModel == TP_EXT
+            tp := f_nearest(dir == 1 ? highsArr : lowsArr, entry, dir, true)
+        else if tpModel == TP_SWING
+            float swl = dir == 1 ? lastExtPH : lastExtPL
+            tp := not na(swl) and dir * (swl - entry) > 0 ? swl : na
+        bool liqModel = tpModel == TP_INT or tpModel == TP_EXT or tpModel == TP_SWING
+        if ok and liqModel
+            if na(tp)
+                ok  := false
+                why := "Kein Liquiditätsziel"
+            else if dir * (tp - entry) / riskDist < minTargetRR
+                ok  := false
+                why := "Ziel-CRV unter Minimum"
+        if usePartial
+            tp1 := entry + dir * partialR * riskDist
+            if not na(tp) and dir * (tp - tp1) <= 0
+                tp1 := na
+    float beLvl = useBEStruct ? f_nearest(dir == 1 ? highsArr : lowsArr, entry, dir, false) : na
+    [ok, why, entry, stop, tp, tp1, qty, riskMoney, limitPx, beLvl]
+
+f_exitJson(string sigId, int dir, string reason, float price, string portion) =>
+    LB + f_kv("type", f_s("exit")) + "," + f_kv("strategy_id", f_s(STRAT_ID)) + "," + f_kv("version", f_s(VERSION)) + "," + f_kv("signal_id", f_s(sigId)) + "," + f_kv("symbol", f_s(symId)) + "," + f_kv("timeframe", f_s(timeframe.period)) + "," + f_kv("side", f_s(dir == 1 ? "long" : "short")) + "," + f_kv("reason", f_s(reason)) + "," + f_kv("price", f_n(price)) + "," + f_kv("fill_price", f_s("{{strategy.order.price}}")) + "," + f_kv("portion", f_s(portion)) + RB
+
+// ════════════════════════════════════════════════════════════════════════════
+//  POSITIONSMANAGEMENT
+// ════════════════════════════════════════════════════════════════════════════
+bool inPos = strategy.position_size != 0
+
+// Füllung erkennen
+if actPending and inPos
+    actPending := false
+    actFill    := strategy.position_avg_price
+    actFillBar := bar_index
+
+// In derselben Kerze gefüllt und wieder geschlossen
+if actPending and not inPos and actDoneSeen
+    actPending := false
+
+// Offene Order verfallen lassen: Market nach 1 Kerze nicht ausgeführt, Limit abgelaufen oder Sperre aktiv
+int validBars = actIsLimit ? limitValid : 1
+if actPending and not inPos and (bar_index - actSigBar >= validBars or (actIsLimit and (timeBlock != "" or lossBlock != "")))
+    string cancelWhy = not actIsLimit ? "Order nicht ausgeführt (Margin prüfen)" : bar_index - actSigBar >= limitValid ? "Limit nicht gefüllt" : "Sperre aktiv: " + (timeBlock != "" ? timeBlock : lossBlock)
+    strategy.cancel(actId)
+    alert(LB + f_kv("type", f_s("cancel")) + "," + f_kv("strategy_id", f_s(STRAT_ID)) + "," + f_kv("signal_id", f_s(actSigId)) + "," + f_kv("reason", f_s(cancelWhy)) + RB, alert.freq_once_per_bar_close)
+    actPending := false
+
+// Kein offener Trade mehr: Zustand zurücksetzen
+if actId != "" and not actPending and not inPos
+    actId       := ""
+    actFillBar  := na
+    actDoneSeen := false
+
+if inPos and actId != ""
+    if usePartial and not tp1Done and math.abs(strategy.position_size) < initQty * 0.9999
+        tp1Done := true
+    float d = actDir
+    // Break-even: Stop wird nur in Gewinnrichtung verschoben, nie erweitert
+    float costPx = beInclCosts and not na(fx) and fx > 0 ? feePerUnit / fx / pv + actFill * feePct / 100 + slipTicks * tick : 0.0
+    float beStop = actFill + d * (nz(costPx) + beOffTicks * tick)
+    if useBE and not beDone and d * ((d == 1 ? high : low) - actFill) >= beR * actRisk
+        actStop := d == 1 ? math.max(actStop, beStop) : math.min(actStop, beStop)
+        beDone  := true
+    if useBEStruct and not beDone and not na(actBELvl) and (d == 1 ? high >= actBELvl : low <= actBELvl)
+        actStop := d == 1 ? math.max(actStop, beStop) : math.min(actStop, beStop)
+        beDone  := true
+    // Trailing Stop (ATR), aktiv ab trailActR
+    if tpModel == TP_TRAIL and not na(atr) and d * ((d == 1 ? high : low) - actFill) >= trailActR * actRisk
+        float tr = close - d * trailATR * atr
+        actStop := d == 1 ? math.max(actStop, tr) : math.min(actStop, tr)
+    // Zeit-, EMA-, Haltedauer- und Schließfenster-Exit (Ausführung zur nächsten Eröffnung)
+    int  held     = bar_index - actFillBar
+    bool emaExit  = tpModel == TP_EMA and (d == 1 ? close < emaS : close > emaS)
+    bool timeExit = tpModel == TP_TIME and held >= timeExitBars
+    bool holdExit = maxHoldBars > 0 and held >= maxHoldBars
+    bool winExit  = useCloseWin and f_inSess(tEntry, closeWin, "Europe/Berlin")
+    if emaExit or timeExit or holdExit or winExit
+        string rsn = emaExit ? "EMA" : timeExit ? "TIME" : holdExit ? "MAXHOLD" : "SESSION"
+        strategy.close(actId, comment = rsn, alert_message = f_exitJson(actSigId, actDir, rsn, close, "rest"))
+
+// ════════════════════════════════════════════════════════════════════════════
+//  SIGNAL → GATES → ORDER
+// ════════════════════════════════════════════════════════════════════════════
+int   sigDir = fireL ? 1 : fireS ? -1 : 0
+float sigExt = fireL ? longSet.relExt : fireS ? shortSet.relExt : na
+string gate = ""
+if sigDir != 0
+    string fr = f_filters(sigDir)
+    gate := (sigDir == 1 and dirMode == DIR_SHORT) or (sigDir == -1 and dirMode == DIR_LONG) ? "Richtung deaktiviert" : fr != "" ? "Filter " + fr : timeBlock != "" ? timeBlock : riskBlock != "" ? riskBlock : inPos or actPending ? "Position oder Order offen" : ""
+
+string volReg = na(relVol) ? "unbekannt" : relVol < volLow ? "niedrig" : relVol > volHigh ? "hoch" : "normal"
+
+string rejectTxt = ""
+if sigDir != 0 and gate == ""
+    [ok, why, pEntry, pStop, pTP, pTP1, pQty, pRiskM, pLimit, pBE] = f_plan(sigDir, sigExt)
+    if not ok
+        rejectTxt := why
+    else
+        sigCount += 1
+        bool  isLong   = sigDir == 1
+        bool  isLimit  = orderType == OT_LMT
+        float legSp    = isLong ? longSet.legSpread : shortSet.legSpread
+        int   legBr    = isLong ? longSet.legBars : shortSet.legBars
+        actId        := (isLong ? "L" : "S") + str.tostring(sigCount)
+        actSigId     := syminfo.ticker + "_" + timeframe.period + "_" + varCode + "_" + actId + "_" + str.tostring(time)
+        actDir       := sigDir
+        actEntry     := pEntry
+        actFill      := pEntry
+        actStop      := pStop
+        actTP        := pTP
+        actTP1       := pTP1
+        actRisk      := sigDir * (pEntry - pStop)
+        actRiskMoney := pRiskM
+        actBELvl     := pBE
+        actSigBar    := bar_index
+        actFillBar   := na
+        actPending   := true
+        actIsLimit   := isLimit
+        initQty      := pQty
+        actDoneSeen  := false
+        tp1Done      := false
+        beDone       := false
+        tradesToday  += 1
+        riskMap.put(actId, pRiskM)
+        string otTxt = isLimit ? "Limit " + limitZone : "Market"
+        string meta  = "id=" + actId + "|var=" + varCode + "|d=" + (isLong ? "L" : "S") + "|sw=" + sweepMode + "|tr=" + trigTxt + "|ot=" + otTxt + "|sl=" + slModel + "|tp=" + tpModel + "|rr=" + str.tostring(rr) + "|ph=" + phase + "|ses=" + sessName + "|vr=" + volReg + "|adx=" + f_n(math.round(adxV, 1)) + "|sp=" + f_n(math.round(legSp, 2)) + "|rk=" + f_n(pRiskM)
+        string fillJson = LB + f_kv("type", f_s("fill")) + "," + f_kv("strategy_id", f_s(STRAT_ID)) + "," + f_kv("signal_id", f_s(actSigId)) + "," + f_kv("symbol", f_s(symId)) + "," + f_kv("side", f_s(isLong ? "long" : "short")) + "," + f_kv("price", f_n(pEntry)) + "," + f_kv("fill_price", f_s("{{strategy.order.price}}")) + RB
+        strategy.entry(actId, isLong ? strategy.long : strategy.short, qty = pQty, limit = isLimit ? pLimit : na, comment = meta, alert_message = fillJson)
+        int validMs = (isLimit ? limitValid : 1) * timeframe.in_seconds() * 1000
+        string sj = LB + f_kv("type", f_s("signal")) + "," + f_kv("strategy_id", f_s(STRAT_ID)) + "," + f_kv("version", f_s(VERSION)) + "," + f_kv("signal_id", f_s(actSigId)) + "," + f_kv("symbol", f_s(symId)) + "," + f_kv("ticker", f_s(syminfo.ticker)) + "," + f_kv("side", f_s(isLong ? "long" : "short")) + "," + f_kv("timeframe", f_s(timeframe.period)) + "," + f_kv("timestamp", str.tostring(tEntry)) + "," + f_kv("entry_type", f_s(isLimit ? "limit" : "market")) + "," + f_kv("order_type", f_s(otTxt)) + "," + f_kv("entry_price", f_n(pEntry)) + "," + f_kv("stop_loss", f_n(pStop)) + "," + f_kv("take_profit", f_n(pTP)) + "," + f_kv("take_profit_1", f_n(pTP1)) + "," + f_kv("qty", f_n(pQty)) + "," + f_kv("risk_amount", f_n(pRiskM)) + "," + f_kv("currency", f_s(strategy.account_currency)) + "," + f_kv("risk_pct", f_n(riskPct)) + "," + f_kv("valid_until", str.tostring(tEntry + validMs)) + "," + f_kv("regime", f_s(isLong ? "bull" : "bear")) + "," + f_kv("vol_regime", f_s(volReg)) + "," + f_kv("adx", f_n(math.round(adxV, 1))) + "," + f_kv("ema_spread_atr", f_n(math.round(legSp, 2))) + "," + f_kv("trend_bars", f_n(legBr)) + "," + f_kv("session", f_s(sessName)) + "," + f_kv("phase", f_s(phase)) + "," + f_kv("sweep_mode", f_s(sweepMode)) + "," + f_kv("entry_trigger", f_s(trigTxt)) + "," + f_kv("sl_model", f_s(slModel)) + "," + f_kv("tp_model", f_s(tpModel)) + "," + f_kv("rr", f_n(tpModel == TP_RR ? rr : na)) + "," + f_kv("sweep_extreme", f_n(sigExt)) + "," + f_kv("variant", f_s(varCode)) + "," + f_kv("instance", f_s(instTag)) + RB
+        alert(sj, alert.freq_once_per_bar_close)
+        label.new(bar_index, isLong ? low : high, (isLong ? "▲ LONG" : "▼ SHORT") + "\nSL " + str.tostring(pStop, format.mintick) + (na(pTP) ? "" : "\nTP " + str.tostring(pTP, format.mintick)), style = isLong ? label.style_label_up : label.style_label_down, color = isLong ? color.new(color.teal, 0) : color.new(color.maroon, 0), textcolor = color.white, size = size.small)
+else if sigDir != 0
+    rejectTxt := gate
+
+// Exit-Orders: bei jeder Kerze mit aktuellem Stop erneuert (auch direkt auf der Signalkerze)
+if actId != "" and (strategy.position_size != 0 or actPending)
+    string slTxt = beDone ? "BE" : "SL"
+    string p1    = str.tostring(partialPct / 100.0)
+    if usePartial and not tp1Done and not na(actTP1)
+        strategy.exit("X1_" + actId, from_entry = actId, qty_percent = partialPct, limit = actTP1, stop = actStop, comment_profit = "TP1", comment_loss = slTxt, alert_profit = f_exitJson(actSigId, actDir, "TP1", actTP1, p1), alert_loss = f_exitJson(actSigId, actDir, slTxt, actStop, p1))
+    strategy.exit("X_" + actId, from_entry = actId, limit = actTP, stop = actStop, comment_profit = "TP", comment_loss = slTxt, alert_profit = f_exitJson(actSigId, actDir, "TP", actTP, "rest"), alert_loss = f_exitJson(actSigId, actDir, slTxt, actStop, "rest"))
+
+if showRejects
+    string rl = rejL != "" ? "Long ✗ " + rejL : sigDir == 1 and rejectTxt != "" ? "Long ✗ " + rejectTxt : ""
+    string rs = rejS != "" ? "Short ✗ " + rejS : sigDir == -1 and rejectTxt != "" ? "Short ✗ " + rejectTxt : ""
+    if rl != ""
+        label.new(bar_index, low, rl, style = label.style_label_up, color = color.new(color.gray, 60), textcolor = color.white, size = size.tiny)
+    if rs != ""
+        label.new(bar_index, high, rs, style = label.style_label_down, color = color.new(color.gray, 60), textcolor = color.white, size = size.tiny)
+
+// ════════════════════════════════════════════════════════════════════════════
+//  VISUALISIERUNG
+// ════════════════════════════════════════════════════════════════════════════
+plot(emaF, "EMA schnell", color = color.new(color.orange, 0), linewidth = 2)
+plot(emaS, "EMA langsam", color = color.new(color.blue, 0), linewidth = 2)
+bgcolor(showRegime ? (regime == 1 ? color.new(color.green, 93) : regime == -1 ? color.new(color.red, 93) : color.new(color.gray, 95)) : na, title = "Regime")
+bgcolor(showNoTrade and (timeBlock != "" or riskBlock != "") ? color.new(color.black, 90) : na, title = "No-Trade")
+plotshape(showPivots and not na(phInt), "Swing High", shape.circle, location.abovebar, color.new(color.red, 40), offset = -intRight, size = size.tiny)
+plotshape(showPivots and not na(plInt), "Swing Low", shape.circle, location.belowbar, color.new(color.green, 40), offset = -intRight, size = size.tiny)
+plotshape(showSweeps and bullSweepNow, "Bull Sweep", shape.triangleup, location.belowbar, color.new(color.lime, 0), size = size.small, text = "SW")
+plotshape(showSweeps and bearSweepNow, "Bear Sweep", shape.triangledown, location.abovebar, color.new(color.fuchsia, 0), size = size.small, text = "SW")
+bool showTrade = actId != "" and (inPos or actPending)
+plot(showTrade ? actEntry : na, "Entry", color.new(color.gray, 0), style = plot.style_linebr)
+plot(showTrade ? actStop : na, "Stop", color.new(color.red, 0), style = plot.style_linebr, linewidth = 2)
+plot(showTrade ? actTP : na, "TP", color.new(color.green, 0), style = plot.style_linebr, linewidth = 2)
+plot(showTrade ? actTP1 : na, "TP1", color.new(color.green, 50), style = plot.style_linebr)
+
+// ─── Dashboard ──────────────────────────────────────────────────────────────
+var table dash = table.new(position.top_right, 2, 22, bgcolor = color.new(color.black, 15), border_width = 1, border_color = color.new(color.gray, 70))
+f_row(int r, string k, string v, color c) =>
+    table.cell(dash, 0, r, k, text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+    table.cell(dash, 1, r, v, text_color = c, text_size = size.small, text_halign = text.align_right)
+
+if showDash and barstate.islast
+    int   n      = rList.size()
+    int   wins   = 0
+    int   losses = 0
+    float sumW   = 0.0
+    float sumL   = 0.0
+    if n > 0
+        for r in rList
+            if r > BE_TOL
+                wins += 1
+                sumW += r
+            else if r < -BE_TOL
+                losses += 1
+                sumL   += r
+    int   bes   = n - wins - losses
+    float wr    = n > 0 ? float(wins) / n * 100 : na
+    float pf    = sumL != 0 ? sumW / math.abs(sumL) : na
+    float expR  = n > 0 ? rList.avg() : na
+    float avgW  = wins > 0 ? sumW / wins : na
+    float avgL  = losses > 0 ? sumL / losses : na
+    float rf    = strategy.max_drawdown > 0 ? strategy.netprofit / strategy.max_drawdown : na
+    color white = color.white
+    string ccy  = strategy.account_currency
+    f_row(0, "CMC Crossback v" + VERSION, syminfo.ticker + " " + timeframe.period, color.yellow)
+    f_row(1, "Variante", (sweepMode == SW_BEFORE ? "SW vor" : sweepMode == SW_DURING ? "SW während" : "SW Fenster") + " / " + trigTxt + " / SL " + str.substring(slModel, 0, 1) + " / " + tpModel, white)
+    f_row(2, "Trades (Setups)", str.tostring(n), white)
+    f_row(3, "Gewinner / Verlierer / BE", str.tostring(wins) + " / " + str.tostring(losses) + " / " + str.tostring(bes), white)
+    f_row(4, "Trefferquote", na(wr) ? "–" : str.tostring(wr, "#.0") + " %", white)
+    f_row(5, "Ø Gewinn / Ø Verlust (R)", (na(avgW) ? "–" : str.tostring(avgW, "#.00")) + " / " + (na(avgL) ? "–" : str.tostring(avgL, "#.00")), white)
+    f_row(6, "Profit Factor (R)", na(pf) ? "–" : str.tostring(pf, "#.00"), na(pf) ? white : pf >= 1 ? color.lime : color.red)
+    f_row(7, "Expectancy (R)", na(expR) ? "–" : str.tostring(expR, "#.000"), na(expR) ? white : expR >= 0 ? color.lime : color.red)
+    f_row(8, "Summe R", str.tostring(cumR, "#.00"), cumR >= 0 ? color.lime : color.red)
+    f_row(9, "Netto nach Kosten", str.tostring(strategy.netprofit, "#.00") + " " + ccy, strategy.netprofit >= 0 ? color.lime : color.red)
+    f_row(10, "Max. Drawdown", str.tostring(strategy.max_drawdown, "#.00") + " " + ccy, white)
+    f_row(11, "Max. Drawdown (R)", str.tostring(maxDDR, "#.00"), white)
+    f_row(12, "Recovery Factor", na(rf) ? "–" : str.tostring(rf, "#.00"), white)
+    f_row(13, "Max. Verlustserie", str.tostring(maxStreak), white)
+    f_row(14, "Ø Haltedauer (Kerzen)", holdList.size() > 0 ? str.tostring(holdList.avg(), "#.0") : "–", white)
+    f_row(15, "Ø MAE / Ø MFE (R)", maeList.size() > 0 ? str.tostring(maeList.avg(), "#.00") + " / " + str.tostring(mfeList.avg(), "#.00") : "–", white)
+    f_row(16, "Regime aktuell", regime == 1 ? "bullisch" : regime == -1 ? "bärisch" : "neutral", regime == 1 ? color.lime : regime == -1 ? color.red : color.gray)
+    f_row(17, "Aktuelles Risiko", inPos and not na(actRiskMoney) ? str.tostring(actRiskMoney, "#.00") + " " + ccy + " = " + str.tostring(actRiskMoney / strategy.equity * 100, "#.00") + " %" : "keine Position", white)
+    f_row(18, "Status", riskBlock != "" ? "GESPERRT: " + riskBlock : timeBlock != "" ? "Pause: " + timeBlock : "handelsbereit", riskBlock != "" ? color.red : timeBlock != "" ? color.orange : color.lime)
+    f_row(19, "Phase", phase + " / " + tradePhase, white)
+    f_row(20, "Stichprobe", n < 30 ? "⚠ unter 30 Trades: kaum belastbar" : n < 100 ? "⚠ unter 100 Trades: eingeschränkt belastbar" : "ausreichend, mindestens 100", n < 30 ? color.red : n < 100 ? color.orange : color.lime)
